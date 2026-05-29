@@ -9,11 +9,20 @@ from __future__ import annotations
 
 import json
 import re
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from typing import Optional, Type, TypeVar
 
 from pydantic import BaseModel
 
 from ..db import transaction
+
+# Hard wall-clock guard around every Anthropic call. Same root-cause as the
+# arXiv/s2 fix: a half-dead keepalive socket can hang SSL recv past httpx's
+# internal timeout. The Anthropic SDK does not own its pool any more carefully
+# than ours, despite earlier assumption. 180s is generous for a Sonnet
+# judgment with prompt caching; well under a per-paper budget.
+_LLM_HARD_TIMEOUT = 180.0
+_executor = ThreadPoolExecutor(max_workers=16, thread_name_prefix="llm-call")
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -58,11 +67,20 @@ class LLM:
     def client(self):
         if self._client is None:
             import anthropic  # lazy
+            import httpx
 
-            # Let the SDK own retries — it honors retry-after headers and adds
-            # proper jitter. Wrapping with tenacity on top compounds backoffs
-            # across both layers and creates apparent hangs under concurrency.
-            self._client = anthropic.Anthropic(timeout=120.0, max_retries=5)
+            # Same no-keepalive fix we shipped for arXiv/S2: do not reuse
+            # sockets across requests, so a half-dead one can never hang
+            # SSL recv past timeout. Pass a custom httpx.Client to the SDK.
+            http_client = httpx.Client(
+                limits=httpx.Limits(max_keepalive_connections=0),
+                timeout=httpx.Timeout(connect=10.0, read=120.0, write=10.0, pool=5.0),
+            )
+            # SDK still owns retries (max_retries=5, respects retry-after);
+            # we just gave it a healthier transport.
+            self._client = anthropic.Anthropic(
+                timeout=120.0, max_retries=5, http_client=http_client
+            )
         return self._client
 
     def _account(self, model: str, usage) -> None:
@@ -76,6 +94,16 @@ class LLM:
                 (in_tok + out_tok, dollars, self.run_id),
             )
 
+    def _raw_complete(self, model, system_param, user, max_tokens):
+        resp = self.client.messages.create(
+            model=model,
+            max_tokens=max_tokens,
+            system=system_param,
+            messages=[{"role": "user", "content": user}],
+        )
+        self._account(model, resp.usage)
+        return "".join(b.text for b in resp.content if getattr(b, "type", None) == "text")
+
     def complete(
         self,
         model: str,
@@ -85,20 +113,25 @@ class LLM:
         max_tokens: int = 2048,
         cache_system: bool = True,
     ) -> str:
-        """One completion. Caches the system block when it is reused across calls."""
+        """One completion, with a hard wall-clock guard.
+
+        Even with the no-keepalive transport above, defense in depth: a future
+        that does not return within _LLM_HARD_TIMEOUT is abandoned and we raise.
+        The worker thread may still finish in the background; we move on.
+        """
         system_param = (
             [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}]
             if cache_system
             else system
         )
-        resp = self.client.messages.create(
-            model=model,
-            max_tokens=max_tokens,
-            system=system_param,
-            messages=[{"role": "user", "content": user}],
-        )
-        self._account(model, resp.usage)
-        return "".join(b.text for b in resp.content if getattr(b, "type", None) == "text")
+        fut = _executor.submit(self._raw_complete, model, system_param, user, max_tokens)
+        try:
+            return fut.result(timeout=_LLM_HARD_TIMEOUT)
+        except FutureTimeout:
+            fut.cancel()
+            raise RuntimeError(
+                f"hard {int(_LLM_HARD_TIMEOUT)}s wall-clock exceeded on Anthropic call ({model})"
+            )
 
     def complete_json(
         self,
