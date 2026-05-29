@@ -1,0 +1,24 @@
+You are proposing a NOVEL research extension that COMBINES two papers that have
+likely not been combined before. Ground it concretely; avoid vague "apply X to Y".
+
+PAPER A (focus):
+{a_title}
+{a_abstract}
+
+PAPER B (partner):
+{b_title}
+{b_abstract}
+
+Propose AT MOST {n} concrete extension(s) that genuinely combine the methods or
+insights of A and B into something neither did alone. Each must be specific
+enough to be a single project. Emit a JSON array; each element MUST use exactly
+these keys:
+{
+  "text": one sentence stating the combined extension plainly,
+  "source_quote": null,
+  "mechanism": how the two are combined technically,
+  "proposed_change": what is new relative to BOTH papers,
+  "expected_outcome": what it would show if it worked,
+  "why_open": why this combination likely has not been done yet
+}
+Return only JSON. Return [] if no genuine, non-trivial combination is sensible.

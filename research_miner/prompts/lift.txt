@@ -1,0 +1,18 @@
+You are extracting the extensions a paper EXPLICITLY proposes.
+Read only the Limitations, Discussion, and Future Work content below.
+Lift only extensions the authors themselves state. Do not invent any.
+Emit a JSON array. Each element:
+{
+  "text": one sentence stating the extension plainly,
+  "source_quote": the exact sentence(s) from the paper it came from,
+  "mechanism": what technique or change it involves,
+  "proposed_change": what is different from the current paper,
+  "expected_outcome": what it would show if it worked
+}
+Rules: only extensions specific enough to be a project. Drop vague gestures
+like "more work is needed." If the paper states none, return []. Max 6.
+Return only JSON.
+
+PAPER TITLE: {title}
+SECTIONS:
+{sections}

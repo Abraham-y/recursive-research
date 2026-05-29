@@ -1,0 +1,36 @@
+[project]
+name = "research-miner"
+version = "0.1.0"
+description = "Mines recent papers for open research leaves: extensions nobody has done yet."
+requires-python = ">=3.11"
+dependencies = [
+    "anthropic>=0.40",
+    "httpx>=0.27",
+    "tenacity>=9.0",
+    "pydantic>=2.7",
+    "typer>=0.12",
+    "sqlite-vec>=0.1.6",
+    "numpy>=1.26",
+    "beautifulsoup4>=4.12",
+    "python-dotenv>=1.0",
+]
+
+[project.optional-dependencies]
+# Local, zero-per-call embeddings. Heavy (pulls torch); install only if you
+# don't want to use a hosted embeddings API.
+local-embed = ["sentence-transformers>=3.0"]
+# Hosted embeddings (cheap, higher quality on dense research text).
+openai-embed = ["openai>=1.40"]
+voyage-embed = ["voyageai>=0.2"]
+# Graph visualization: standalone interactive HTML + a Streamlit browser.
+viz = ["pyvis>=0.3.2", "streamlit>=1.30"]
+
+[project.scripts]
+miner = "research_miner.cli:app"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["research_miner"]
