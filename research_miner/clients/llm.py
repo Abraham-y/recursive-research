@@ -16,6 +16,30 @@ from pydantic import BaseModel
 
 from ..db import transaction
 
+
+def _conn_retry(fn, *args, **kwargs):
+    """Call fn with up to 3 attempts on Anthropic connection-level errors only.
+
+    The SDK already retries internally with max_retries=5, but the 3-hour live
+    run showed those retries do not always recover from a network blip that
+    lands inside the batch flow. This is a thin defensive wrapper on top of
+    the SDK, restricted to APIConnectionError/APITimeoutError. Critically,
+    we do NOT retry rate-limit or auth errors — stacking retries there is
+    the bug we proved earlier on the sync path.
+    """
+    import time as _time
+    import anthropic
+    transient = (anthropic.APIConnectionError, anthropic.APITimeoutError)
+    last_exc = None
+    for attempt in range(3):
+        try:
+            return fn(*args, **kwargs)
+        except transient as e:
+            last_exc = e
+            if attempt < 2:
+                _time.sleep(2.0 + attempt * 4.0)  # 2s, 6s
+    raise last_exc
+
 # Hard wall-clock guard around every Anthropic call. Same root-cause as the
 # arXiv/s2 fix: a half-dead keepalive socket can hang SSL recv past httpx's
 # internal timeout. The Anthropic SDK does not own its pool any more carefully
@@ -83,10 +107,12 @@ class LLM:
             )
         return self._client
 
-    def _account(self, model: str, usage) -> None:
+    def _account(self, model: str, usage, *, batch: bool = False) -> None:
         in_tok = getattr(usage, "input_tokens", 0) + getattr(usage, "cache_read_input_tokens", 0)
         out_tok = getattr(usage, "output_tokens", 0)
         dollars = _estimate_dollars(model, in_tok, out_tok)
+        if batch:
+            dollars *= 0.5  # Anthropic batch is 50% of sync pricing
         with transaction(self.conn):
             self.conn.execute(
                 "UPDATE runs SET tokens_used = COALESCE(tokens_used,0) + ?, "
@@ -152,3 +178,113 @@ class LLM:
         if as_list:
             return [schema.model_validate(d) for d in data]
         return schema.model_validate(data)
+
+    # --- Anthropic batch API (spec section 7d) ----------------------------
+    # The verification fan-out is the dominant cost. Submit a batch of all
+    # filter or judge requests for one paper, poll until done, parse results.
+    # 50% cheaper than sync; no live-connection concerns; bounded per-call
+    # SSL surface (just three submit + poll cycles per paper).
+
+    def submit_batch(
+        self,
+        model: str,
+        system: str,
+        items: list[dict],
+        *,
+        max_tokens: int = 256,
+        cache_system: bool = True,
+    ) -> str:
+        """Submit a batch of completions sharing a system prompt. Returns batch_id.
+
+        `items` is a list of {"custom_id": str, "user": str}. Each request reuses
+        the same system + model; only the user content varies.
+        """
+        if not items:
+            raise ValueError("submit_batch: empty items")
+        system_param = (
+            [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}]
+            if cache_system
+            else system
+        )
+        requests = [
+            {
+                "custom_id": item["custom_id"],
+                "params": {
+                    "model": model,
+                    "max_tokens": max_tokens,
+                    "system": system_param,
+                    "messages": [{"role": "user", "content": item["user"]}],
+                },
+            }
+            for item in items
+        ]
+        batch = _conn_retry(self.client.messages.batches.create, requests=requests)
+        return batch.id
+
+    def poll_batch(self, batch_id: str) -> dict:
+        """Return {'status': str, 'counts': dict-like}. status one of
+        'in_progress' | 'canceling' | 'ended'."""
+        batch = _conn_retry(self.client.messages.batches.retrieve, batch_id)
+        counts = batch.request_counts
+        return {
+            "status": batch.processing_status,
+            "succeeded": getattr(counts, "succeeded", 0),
+            "errored": getattr(counts, "errored", 0),
+            "processing": getattr(counts, "processing", 0),
+            "canceled": getattr(counts, "canceled", 0),
+            "expired": getattr(counts, "expired", 0),
+        }
+
+    def get_batch_results(self, batch_id: str, model: str) -> dict[str, str]:
+        """Return {custom_id: response_text}; only succeeded entries included.
+        Token accounting written at batch-rate (50% of sync pricing).
+
+        Retry-safe: collect first, then account, so a mid-stream connection
+        error that gets retried does not double-charge usage."""
+
+        def _collect():
+            collected = []
+            for entry in self.client.messages.batches.results(batch_id):
+                collected.append(entry)
+            return collected
+
+        entries = _conn_retry(_collect)
+        out: dict[str, str] = {}
+        for entry in entries:
+            if entry.result.type != "succeeded":
+                continue
+            msg = entry.result.message
+            text = "".join(b.text for b in msg.content if getattr(b, "type", None) == "text")
+            out[entry.custom_id] = text
+            self._account(model, msg.usage, batch=True)
+        return out
+
+    def run_batch(
+        self,
+        model: str,
+        system: str,
+        items: list[dict],
+        *,
+        max_tokens: int = 256,
+        cache_system: bool = True,
+        poll_seconds: int = 20,
+        max_wait_seconds: int = 1800,
+    ) -> dict[str, str]:
+        """Submit, poll, fetch — the common end-to-end shape. Returns
+        {custom_id: response_text}. Raises RuntimeError on timeout or unexpected
+        terminal status. Missing custom_ids in the returned dict failed/errored."""
+        import time
+        batch_id = self.submit_batch(
+            model, system, items, max_tokens=max_tokens, cache_system=cache_system
+        )
+        deadline = time.monotonic() + max_wait_seconds
+        while True:
+            status = self.poll_batch(batch_id)
+            if status["status"] == "ended":
+                return self.get_batch_results(batch_id, model)
+            if time.monotonic() >= deadline:
+                raise RuntimeError(
+                    f"batch {batch_id} ({model}) exceeded {max_wait_seconds}s wait "
+                    f"(status={status['status']}, processing={status['processing']})"
+                )
+            time.sleep(poll_seconds)

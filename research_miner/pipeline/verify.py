@@ -14,7 +14,7 @@ from .. import config as cfg_mod, prompts, store
 from ..clients import arxiv, semantic_scholar as s2
 from ..clients.cache import Cache
 from ..clients.embeddings import Embedder, cosine
-from ..clients.llm import LLM
+from ..clients.llm import LLM, _extract_json
 from ..config import Config
 from ..models import Candidate, CandidateVerdict, IdeaVerdict
 
@@ -135,6 +135,8 @@ def _judge(llm: LLM, model: str, idea_text: str, source_title: str, c: Candidate
 def verify_idea(
     conn, cache: Cache, embedder: Embedder, llm: LLM, idea: dict, config: Config, run_id: str
 ) -> IdeaVerdict:
+    """Single-idea entry, always sync. Batch consumers call verify_paper_batch
+    directly so that one paper -> 3 batches total, not 3 × N_ideas."""
     source = store.get_paper(conn, idea["source_paper"])
     idea_text = idea["text"]
     cands = gather_candidates(conn, cache, embedder, idea, source, config, run_id)
@@ -162,6 +164,154 @@ def verify_idea(
         store.persist_candidate(conn, idea["id"], c)
 
     return _aggregate(conn, idea, judged, config)
+
+
+def verify_paper_batch(
+    conn, cache: Cache, embedder: Embedder, llm: LLM,
+    paper: dict, ideas: list[dict], config: Config, run_id: str,
+) -> dict[str, IdeaVerdict]:
+    """Verify all of one paper's (non-gated) ideas in 3 batches TOTAL.
+
+    Per-idea batching was 3 × N_ideas serial batch rounds (~2 hr/paper).
+    Paper-level is 3 rounds total — Anthropic processes the whole batch
+    concurrently, so 100 items takes ~the same wall-clock as 5.
+
+    Returns {idea_id: IdeaVerdict}. Candidates are persisted for every idea;
+    idea status is set via _aggregate as a side effect (same as the sync path).
+    """
+    # --- gather per-idea candidates (still uses arxiv + s2 sync) ---
+    idea_cands: dict[str, list[Candidate]] = {}
+    idea_by_id = {i["id"]: i for i in ideas}
+    for idea in ideas:
+        idea_cands[idea["id"]] = gather_candidates(
+            conn, cache, embedder, idea, paper, config, run_id
+        )
+
+    # --- build the flat (idea, candidate) -> custom_id map ---
+    # custom_id format "i<ix>-c<cx>"; we map back via index dicts so the API
+    # never sees DB ids (which contain ':' etc.).
+    iid_list = list(idea_cands.keys())
+    cid_to_cand: dict[str, Candidate] = {}
+    cid_to_iid: dict[str, str] = {}
+    filter_items: list[dict] = []
+    for ix, iid in enumerate(iid_list):
+        idea_text = idea_by_id[iid]["text"]
+        for cx, c in enumerate(idea_cands[iid]):
+            cid = f"i{ix}-c{cx}"
+            cid_to_cand[cid] = c
+            cid_to_iid[cid] = iid
+            filter_items.append({"custom_id": cid, "user": _judge_user(idea_text, "", c)})
+
+    # Short-circuit: nothing to verify at all (no candidates for any idea)
+    if not filter_items:
+        return _persist_and_aggregate_all(conn, idea_cands, idea_by_id, config)
+
+    # --- Tier 1: filter batch (FAST_MODEL), covers ALL ideas' candidates ---
+    try:
+        filter_results = llm.run_batch(
+            cfg_mod.FAST_MODEL, FILTER_SYSTEM, filter_items, max_tokens=64,
+            poll_seconds=config.batch_poll_seconds,
+            max_wait_seconds=config.batch_max_wait_seconds,
+        )
+    except Exception as e:
+        print(f"[warn] paper-level filter batch failed: {e}")
+        filter_results = {}
+
+    survivors_cid: list[str] = []
+    for cid, c in cid_to_cand.items():
+        raw = filter_results.get(cid)
+        keep = True
+        if raw:
+            try:
+                keep = bool(_extract_json(raw).get("relevant", True))
+            except Exception:
+                keep = True  # fail open
+        if keep:
+            survivors_cid.append(cid)
+        else:
+            c.verdict, c.confidence, c.judged_by = "unrelated", 0.5, cfg_mod.FAST_MODEL + ":filter"
+
+    # --- Tier 2: judge batch (SMART_MODEL) on survivors across all ideas ---
+    if survivors_cid:
+        judge_items = []
+        for cid in survivors_cid:
+            iid = cid_to_iid[cid]
+            judge_items.append({
+                "custom_id": cid,
+                "user": _judge_user(idea_by_id[iid]["text"], paper["title"], cid_to_cand[cid]),
+            })
+        try:
+            judge_results = llm.run_batch(
+                cfg_mod.SMART_MODEL, JUDGE_SYSTEM, judge_items, max_tokens=256,
+                poll_seconds=config.batch_poll_seconds,
+                max_wait_seconds=config.batch_max_wait_seconds,
+            )
+        except Exception as e:
+            print(f"[warn] paper-level judge batch failed: {e}")
+            judge_results = {}
+
+        dead_zone_cid: list[str] = []
+        for cid in survivors_cid:
+            c = cid_to_cand[cid]
+            raw = judge_results.get(cid)
+            if not raw:
+                c.verdict, c.confidence, c.judged_by = "unrelated", 0.5, "error"
+                continue
+            try:
+                v = CandidateVerdict.model_validate(_extract_json(raw))
+                c.verdict, c.confidence, c.reason, c.judged_by = (
+                    v.verdict, v.confidence, v.reason, cfg_mod.SMART_MODEL
+                )
+                if config.dead_zone_low <= v.confidence <= config.dead_zone_high:
+                    dead_zone_cid.append(cid)
+            except Exception as e:
+                c.verdict, c.confidence, c.judged_by = "unrelated", 0.5, "error"
+                print(f"[warn] judge parse failed ({c.paper_id}): {e}")
+
+        # --- Tier 3: escalate batch (ESCALATE_MODEL) on dead-zone only ---
+        if dead_zone_cid:
+            esc_items = []
+            for cid in dead_zone_cid:
+                iid = cid_to_iid[cid]
+                esc_items.append({
+                    "custom_id": cid,
+                    "user": _judge_user(idea_by_id[iid]["text"], paper["title"], cid_to_cand[cid]),
+                })
+            try:
+                esc_results = llm.run_batch(
+                    cfg_mod.ESCALATE_MODEL, JUDGE_SYSTEM, esc_items, max_tokens=256,
+                    poll_seconds=config.batch_poll_seconds,
+                    max_wait_seconds=config.batch_max_wait_seconds,
+                )
+            except Exception as e:
+                print(f"[warn] paper-level escalate batch failed: {e}")
+                esc_results = {}
+            for cid in dead_zone_cid:
+                c = cid_to_cand[cid]
+                raw = esc_results.get(cid)
+                if not raw:
+                    continue  # keep judge verdict if escalation missed
+                try:
+                    v = CandidateVerdict.model_validate(_extract_json(raw))
+                    c.verdict, c.confidence, c.reason, c.judged_by = (
+                        v.verdict, v.confidence, v.reason, cfg_mod.ESCALATE_MODEL
+                    )
+                except Exception as e:
+                    print(f"[warn] escalate parse failed ({c.paper_id}): {e}")
+
+    return _persist_and_aggregate_all(conn, idea_cands, idea_by_id, config)
+
+
+def _persist_and_aggregate_all(
+    conn, idea_cands: dict, idea_by_id: dict, config: Config
+) -> dict[str, IdeaVerdict]:
+    """Persist candidates and aggregate to per-idea verdicts."""
+    verdicts: dict[str, IdeaVerdict] = {}
+    for iid, cands in idea_cands.items():
+        for c in cands:
+            store.persist_candidate(conn, iid, c)
+        verdicts[iid] = _aggregate(conn, idea_by_id[iid], cands, config)
+    return verdicts
 
 
 def _aggregate(conn, idea: dict, cands: list[Candidate], config: Config) -> IdeaVerdict:

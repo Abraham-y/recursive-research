@@ -16,8 +16,20 @@ from .. import store
 
 # Watchdog: if a paper takes longer than this with no progress, dump a stack
 # trace to stderr so a future stall is self-diagnosing (no py-spy needed).
+# Tunable via Config.paper_watchdog_seconds; default 600s for sync. Batch path
+# needs more headroom (multiple batches × max_wait_seconds), so the loop scales
+# this when config.use_batch is on.
 _PAPER_WATCHDOG_SECONDS = 600
 faulthandler.enable()
+
+
+def _watchdog_seconds(config) -> int:
+    if not config.use_batch:
+        return config.paper_watchdog_seconds
+    # Batch path: filter + judge + escalate, each up to batch_max_wait_seconds.
+    # Triple it + a candidate-gather buffer; well above the typical happy path.
+    return max(config.paper_watchdog_seconds,
+               3 * config.batch_max_wait_seconds + 300)
 from ..clients.cache import Cache
 from ..clients.embeddings import Embedder
 from ..clients.llm import LLM
@@ -84,33 +96,35 @@ def run(conn, cache: Cache, seed_ids: list[str], config: Config, *,
 
         pid, depth = item["node_id"], item["depth"]
 
-        def process_idea(idea: dict, paper: dict) -> None:
+        def _handle_verdict(idea: dict, verdict, paper: dict) -> None:
+            """Post-verdict: enqueue addressing papers; flag synthesized leaves."""
+            if verdict.status == "done" and (config.max_depth is None or depth < config.max_depth):
+                for ap in verdict.addressing_paper_ids:
+                    if not store.is_enqueued(conn, ap):
+                        ap_paper = store.get_paper(conn, ap)
+                        if ap_paper:
+                            store.enqueue(conn, ap, depth=depth + 1,
+                                          priority=frontier.score_paper(ap_paper, topic_vec, embedder),
+                                          parent_idea=idea["id"], run_id=run_id)
+            if idea["provenance"] == "synthesized" and verdict.status in ("open", "partial"):
+                store.set_review_state(conn, idea["id"], "needs_review")
+
+        def process_idea_sync(idea: dict, paper: dict) -> None:
+            """Sync path: per-idea taste + verify + handle inline."""
             try:
                 t = taste.judge_taste(llm, idea["text"], paper)
                 store.persist_taste(conn, idea["id"], t, _smart())
                 if taste.below_taste_floor(t, config):
                     store.set_idea_status(conn, idea["id"], "skipped_taste")
                     return
-
-                verdict = verify.verify_idea(conn, cache, embedder, llm, idea, config, run_id)
-                # Recurse into the paper that addressed it (depth unbounded unless capped).
-                if verdict.status == "done" and (config.max_depth is None or depth < config.max_depth):
-                    for ap in verdict.addressing_paper_ids:
-                        if not store.is_enqueued(conn, ap):
-                            ap_paper = store.get_paper(conn, ap)
-                            if ap_paper:
-                                store.enqueue(conn, ap, depth=depth + 1,
-                                              priority=frontier.score_paper(ap_paper, topic_vec, embedder),
-                                              parent_idea=idea["id"], run_id=run_id)
-                # Synthesized leaves are seductive-but-maybe-done: flag for review.
-                if idea["provenance"] == "synthesized" and verdict.status in ("open", "partial"):
-                    store.set_review_state(conn, idea["id"], "needs_review")
-            except Exception as e:  # isolate per-idea failures
+                v = verify.verify_idea(conn, cache, embedder, llm, idea, config, run_id)
+                _handle_verdict(idea, v, paper)
+            except Exception as e:
                 store.set_idea_status(conn, idea["id"], "failed")
                 print(f"[warn] idea failed ({idea['id'][:8]}): {e}")
 
         # Arm the watchdog for this paper; cancel on clean exit or exception.
-        faulthandler.dump_traceback_later(_PAPER_WATCHDOG_SECONDS, file=sys.stderr)
+        faulthandler.dump_traceback_later(_watchdog_seconds(config), file=sys.stderr)
         try:
             paper = store.get_paper(conn, pid)
             ideas = extract.extract_ideas(conn, cache, llm, pid, config,
@@ -118,10 +132,52 @@ def run(conn, cache: Cache, seed_ids: list[str], config: Config, *,
             if config.enable_synthesis:
                 ideas += synthesize.synthesize_ideas(conn, cache, llm, embedder, pid, config,
                                                       depth=depth, run_id=run_id)
-            for idea_summary in ideas:
-                idea = next((i for i in store.get_ideas(conn, pid) if i["id"] == idea_summary["id"]), None)
-                if idea:
-                    process_idea(idea, paper)
+
+            if config.use_batch:
+                # Batch path: phases must be explicit so a single verify call
+                # covers ALL the paper's ideas at once (3 batches/paper, not
+                # 3 × N_ideas). Taste stays per-idea (small, fast, gates cheaply).
+                survivors: list[dict] = []
+                for idea_summary in ideas:
+                    idea = next((i for i in store.get_ideas(conn, pid) if i["id"] == idea_summary["id"]), None)
+                    if not idea:
+                        continue
+                    try:
+                        t = taste.judge_taste(llm, idea["text"], paper)
+                        store.persist_taste(conn, idea["id"], t, _smart())
+                        if taste.below_taste_floor(t, config):
+                            store.set_idea_status(conn, idea["id"], "skipped_taste")
+                        else:
+                            survivors.append(idea)
+                    except Exception as e:
+                        store.set_idea_status(conn, idea["id"], "failed")
+                        print(f"[warn] taste failed ({idea['id'][:8]}): {e}")
+
+                if survivors:
+                    try:
+                        verdicts = verify.verify_paper_batch(
+                            conn, cache, embedder, llm, paper, survivors, config, run_id,
+                        )
+                    except Exception as e:
+                        print(f"[warn] paper batch verify failed ({pid}): {e}")
+                        verdicts = {}
+                    for idea in survivors:
+                        v = verdicts.get(idea["id"])
+                        if v is None:
+                            store.set_idea_status(conn, idea["id"], "failed")
+                            continue
+                        try:
+                            _handle_verdict(idea, v, paper)
+                        except Exception as e:
+                            store.set_idea_status(conn, idea["id"], "failed")
+                            print(f"[warn] post-verdict failed ({idea['id'][:8]}): {e}")
+            else:
+                # Sync path: per-idea inline (unchanged behavior).
+                for idea_summary in ideas:
+                    idea = next((i for i in store.get_ideas(conn, pid) if i["id"] == idea_summary["id"]), None)
+                    if idea:
+                        process_idea_sync(idea, paper)
+
             store.mark_frontier(conn, item["id"], "done")
         except Exception as e:  # one bad paper shouldn't kill the run
             store.mark_frontier(conn, item["id"], "failed")

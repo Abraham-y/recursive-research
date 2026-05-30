@@ -62,7 +62,16 @@ class Config:
     candidate_k: int = 18  # candidates kept per idea after union+dedupe
     citers_after_source_only: bool = True
     enable_web_channel: bool = False  # noisy third tier, off by default
-    judge_workers: int = 4  # concurrent candidate judgments (LLM-bound)
+    judge_workers: int = 4  # concurrent candidate judgments (LLM-bound; sync path only)
+
+    # Batch path (spec section 7d). When on, verify_idea submits filter/judge/
+    # escalate as Anthropic batch jobs instead of live calls. 50% cheaper, no
+    # ThreadPool concurrency on the judging side, no live-call SSL surface.
+    use_batch: bool = os.environ.get("MINER_USE_BATCH", "0") not in ("0", "", "false", "False")
+    batch_poll_seconds: int = 20
+    batch_max_wait_seconds: int = 1800  # 30 min ceiling per batch round
+    # Per-paper watchdog must rise when batches are in flight (legitimate waits).
+    paper_watchdog_seconds: int = 600
 
     # Synthesis: combine papers to propose novel cross-paper extensions (spec §8,
     # Uzzi atypical combinations). Both nearest-neighbor and cross-cluster pairs.
