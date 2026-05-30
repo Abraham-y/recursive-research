@@ -284,13 +284,23 @@ def is_enqueued(conn, node_id: str) -> bool:
 
 
 def pop_highest_pending(conn) -> Optional[dict]:
-    row = conn.execute(
-        "SELECT * FROM frontier WHERE state = 'pending' ORDER BY priority DESC, depth ASC LIMIT 1"
-    ).fetchone()
-    if row is None:
-        return None
+    """Pop the highest-priority pending paper. Atomic across worker threads:
+    the SELECT and the UPDATE happen under the write lock, and the UPDATE
+    is guarded by `state='pending'` so a race-loser returns None."""
     with transaction(conn):
-        conn.execute("UPDATE frontier SET state='active', updated_at=? WHERE id=?", (_now(), row["id"]))
+        row = conn.execute(
+            "SELECT * FROM frontier WHERE state = 'pending' "
+            "ORDER BY priority DESC, depth ASC LIMIT 1"
+        ).fetchone()
+        if row is None:
+            return None
+        cur = conn.execute(
+            "UPDATE frontier SET state='active', updated_at=? "
+            "WHERE id=? AND state='pending'",
+            (_now(), row["id"]),
+        )
+        if cur.rowcount == 0:
+            return None  # someone else grabbed it between SELECT and UPDATE
     return dict(row)
 
 

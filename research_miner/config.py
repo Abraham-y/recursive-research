@@ -73,6 +73,11 @@ class Config:
     # Per-paper watchdog must rise when batches are in flight (legitimate waits).
     paper_watchdog_seconds: int = 600
 
+    # Cross-paper concurrency (Stage 2). When > 1 AND use_batch is on, multiple
+    # papers' batches are in flight simultaneously — wall-clock for a full run
+    # drops from sequential paper-time to ~max(per-paper times). 1 = sequential.
+    paper_workers: int = int(os.environ.get("MINER_PAPER_WORKERS", "4"))
+
     # Synthesis: combine papers to propose novel cross-paper extensions (spec §8,
     # Uzzi atypical combinations). Both nearest-neighbor and cross-cluster pairs.
     enable_synthesis: bool = True

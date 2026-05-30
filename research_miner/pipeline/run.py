@@ -1,15 +1,26 @@
 """The control loop: best-first graph search over papers and ideas (spec 5).
 
-Single-threaded and fully resumable — all state lives in the DB, so a killed
-process picks up from the frontier with no lost work or repeated spend. Never
-blocks on a human; uncertain verdicts are flagged for async review instead.
+Resumable — all state lives in the DB, so a killed process picks up from the
+frontier with no lost work or repeated spend. Never blocks on a human;
+uncertain verdicts are flagged for async review instead.
+
+Two execution shapes:
+  - sequential (config.paper_workers <= 1 OR not config.use_batch):
+        pop -> fully expand -> mark done -> pop next
+  - concurrent (config.paper_workers > 1 AND config.use_batch):
+        a ThreadPoolExecutor holds N papers in flight at once. Each worker
+        runs the same paper-expansion logic; multiple papers' batches are
+        polling Anthropic simultaneously. Wall-clock for a full run drops
+        from sequential paper-time to roughly max(per-paper times).
 """
 
 from __future__ import annotations
 
+import concurrent.futures
 import faulthandler
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 from .. import store
@@ -83,110 +94,182 @@ def run(conn, cache: Cache, seed_ids: list[str], config: Config, *,
                 store.add_run_note(conn, run_id, f"seed failed: {raw}: {e}")
                 print(f"[warn] seed failed ({raw}): {e}")
 
+    if config.use_batch and config.paper_workers > 1:
+        return _run_concurrent(conn, cache, llm, embedder, topic_vec, config, run_id, t0)
+    return _run_sequential(conn, cache, llm, embedder, topic_vec, config, run_id, t0)
+
+
+def _run_sequential(conn, cache, llm, embedder, topic_vec, config, run_id, t0) -> str:
+    """Pop a paper, expand it fully, pop next. Single-threaded."""
     while True:
         item = store.pop_highest_pending(conn)
         if item is None:
             break
         reason = _budget_exceeded(conn, run_id, config, t0)
         if reason:
-            store.mark_frontier(conn, item["id"], "pending")  # leave it for a resume
+            store.mark_frontier(conn, item["id"], "pending")
             store.finish_run(conn, run_id, "aborted")
             print(f"[stop] budget guard tripped: {reason}")
             return run_id
-
-        pid, depth = item["node_id"], item["depth"]
-
-        def _handle_verdict(idea: dict, verdict, paper: dict) -> None:
-            """Post-verdict: enqueue addressing papers; flag synthesized leaves."""
-            if verdict.status == "done" and (config.max_depth is None or depth < config.max_depth):
-                for ap in verdict.addressing_paper_ids:
-                    if not store.is_enqueued(conn, ap):
-                        ap_paper = store.get_paper(conn, ap)
-                        if ap_paper:
-                            store.enqueue(conn, ap, depth=depth + 1,
-                                          priority=frontier.score_paper(ap_paper, topic_vec, embedder),
-                                          parent_idea=idea["id"], run_id=run_id)
-            if idea["provenance"] == "synthesized" and verdict.status in ("open", "partial"):
-                store.set_review_state(conn, idea["id"], "needs_review")
-
-        def process_idea_sync(idea: dict, paper: dict) -> None:
-            """Sync path: per-idea taste + verify + handle inline."""
-            try:
-                t = taste.judge_taste(llm, idea["text"], paper)
-                store.persist_taste(conn, idea["id"], t, _smart())
-                if taste.below_taste_floor(t, config):
-                    store.set_idea_status(conn, idea["id"], "skipped_taste")
-                    return
-                v = verify.verify_idea(conn, cache, embedder, llm, idea, config, run_id)
-                _handle_verdict(idea, v, paper)
-            except Exception as e:
-                store.set_idea_status(conn, idea["id"], "failed")
-                print(f"[warn] idea failed ({idea['id'][:8]}): {e}")
-
-        # Arm the watchdog for this paper; cancel on clean exit or exception.
+        # Per-paper watchdog (only safe single-threaded — faulthandler has a
+        # single global timer).
         faulthandler.dump_traceback_later(_watchdog_seconds(config), file=sys.stderr)
         try:
-            paper = store.get_paper(conn, pid)
-            ideas = extract.extract_ideas(conn, cache, llm, pid, config,
-                                          depth=depth, run_id=run_id, embedder=embedder)
-            if config.enable_synthesis:
-                ideas += synthesize.synthesize_ideas(conn, cache, llm, embedder, pid, config,
-                                                      depth=depth, run_id=run_id)
-
-            if config.use_batch:
-                # Batch path: phases must be explicit so a single verify call
-                # covers ALL the paper's ideas at once (3 batches/paper, not
-                # 3 × N_ideas). Taste stays per-idea (small, fast, gates cheaply).
-                survivors: list[dict] = []
-                for idea_summary in ideas:
-                    idea = next((i for i in store.get_ideas(conn, pid) if i["id"] == idea_summary["id"]), None)
-                    if not idea:
-                        continue
-                    try:
-                        t = taste.judge_taste(llm, idea["text"], paper)
-                        store.persist_taste(conn, idea["id"], t, _smart())
-                        if taste.below_taste_floor(t, config):
-                            store.set_idea_status(conn, idea["id"], "skipped_taste")
-                        else:
-                            survivors.append(idea)
-                    except Exception as e:
-                        store.set_idea_status(conn, idea["id"], "failed")
-                        print(f"[warn] taste failed ({idea['id'][:8]}): {e}")
-
-                if survivors:
-                    try:
-                        verdicts = verify.verify_paper_batch(
-                            conn, cache, embedder, llm, paper, survivors, config, run_id,
-                        )
-                    except Exception as e:
-                        print(f"[warn] paper batch verify failed ({pid}): {e}")
-                        verdicts = {}
-                    for idea in survivors:
-                        v = verdicts.get(idea["id"])
-                        if v is None:
-                            store.set_idea_status(conn, idea["id"], "failed")
-                            continue
-                        try:
-                            _handle_verdict(idea, v, paper)
-                        except Exception as e:
-                            store.set_idea_status(conn, idea["id"], "failed")
-                            print(f"[warn] post-verdict failed ({idea['id'][:8]}): {e}")
-            else:
-                # Sync path: per-idea inline (unchanged behavior).
-                for idea_summary in ideas:
-                    idea = next((i for i in store.get_ideas(conn, pid) if i["id"] == idea_summary["id"]), None)
-                    if idea:
-                        process_idea_sync(idea, paper)
-
-            store.mark_frontier(conn, item["id"], "done")
-        except Exception as e:  # one bad paper shouldn't kill the run
-            store.mark_frontier(conn, item["id"], "failed")
-            print(f"[warn] failed expanding {pid}: {e}")
+            _expand_paper(conn, cache, llm, embedder, topic_vec, config, run_id, item)
         finally:
             faulthandler.cancel_dump_traceback_later()
-
     store.finish_run(conn, run_id, "done")
     return run_id
+
+
+def _run_concurrent(conn, cache, llm, embedder, topic_vec, config, run_id, t0) -> str:
+    """N papers in flight simultaneously. Their Anthropic batches poll
+    concurrently on our side; Anthropic processes them concurrently on theirs."""
+    pool = ThreadPoolExecutor(
+        max_workers=config.paper_workers, thread_name_prefix="paper"
+    )
+    inflight: dict[concurrent.futures.Future, dict] = {}  # future -> frontier item
+    print(f"[loop] concurrent: {config.paper_workers} paper workers")
+
+    # NB: faulthandler.dump_traceback_later has only one global timer, so a
+    # per-paper watchdog is incoherent under concurrency. Budget guards
+    # (max_dollars, max_wall_seconds) backstop runaway.
+
+    try:
+        while True:
+            # Top off the pool with new work from the frontier.
+            while len(inflight) < config.paper_workers:
+                if _budget_exceeded(conn, run_id, config, t0):
+                    break  # don't accept new work past the budget
+                item = store.pop_highest_pending(conn)
+                if item is None:
+                    break
+                fut = pool.submit(
+                    _expand_paper, conn, cache, llm, embedder, topic_vec,
+                    config, run_id, item,
+                )
+                inflight[fut] = item
+
+            # Budget guard: stop accepting new work; let in-flight settle.
+            reason = _budget_exceeded(conn, run_id, config, t0)
+            if reason and not inflight:
+                store.finish_run(conn, run_id, "aborted")
+                print(f"[stop] budget guard tripped: {reason}")
+                return run_id
+
+            if not inflight:
+                break  # frontier empty AND nothing in flight
+
+            # Wait for at least one future to complete (or wake every 30s to
+            # re-check the budget / top-off opportunity from recursion).
+            done, _ = concurrent.futures.wait(
+                set(inflight.keys()), timeout=30,
+                return_when=concurrent.futures.FIRST_COMPLETED,
+            )
+            for fut in done:
+                item = inflight.pop(fut)
+                try:
+                    fut.result()
+                except Exception as e:
+                    print(f"[warn] paper expansion crashed ({item['node_id']}): {e}")
+                    try:
+                        store.mark_frontier(conn, item["id"], "failed")
+                    except Exception:
+                        pass
+
+        store.finish_run(conn, run_id, "done")
+        return run_id
+    finally:
+        pool.shutdown(wait=True)
+
+
+def _expand_paper(conn, cache, llm, embedder, topic_vec, config, run_id, item) -> None:
+    """Expand one frontier paper end-to-end: extract + synth + taste + verify
+    (batch path here, since concurrent mode requires batch) + post-verdict.
+
+    Per-paper failures are isolated to this paper. Marks frontier 'done' or
+    'failed' on the way out. Safe to call from worker threads — every write
+    goes through store helpers which serialize through _WRITE_LOCK.
+    """
+    pid, depth = item["node_id"], item["depth"]
+
+    def _handle_verdict(idea: dict, verdict, paper: dict) -> None:
+        if verdict.status == "done" and (config.max_depth is None or depth < config.max_depth):
+            for ap in verdict.addressing_paper_ids:
+                if not store.is_enqueued(conn, ap):
+                    ap_paper = store.get_paper(conn, ap)
+                    if ap_paper:
+                        store.enqueue(conn, ap, depth=depth + 1,
+                                      priority=frontier.score_paper(ap_paper, topic_vec, embedder),
+                                      parent_idea=idea["id"], run_id=run_id)
+        if idea["provenance"] == "synthesized" and verdict.status in ("open", "partial"):
+            store.set_review_state(conn, idea["id"], "needs_review")
+
+    try:
+        paper = store.get_paper(conn, pid)
+        ideas = extract.extract_ideas(conn, cache, llm, pid, config,
+                                      depth=depth, run_id=run_id, embedder=embedder)
+        if config.enable_synthesis:
+            ideas += synthesize.synthesize_ideas(conn, cache, llm, embedder, pid, config,
+                                                  depth=depth, run_id=run_id)
+
+        if config.use_batch:
+            survivors: list[dict] = []
+            for idea_summary in ideas:
+                idea = next((i for i in store.get_ideas(conn, pid) if i["id"] == idea_summary["id"]), None)
+                if not idea:
+                    continue
+                try:
+                    t = taste.judge_taste(llm, idea["text"], paper)
+                    store.persist_taste(conn, idea["id"], t, _smart())
+                    if taste.below_taste_floor(t, config):
+                        store.set_idea_status(conn, idea["id"], "skipped_taste")
+                    else:
+                        survivors.append(idea)
+                except Exception as e:
+                    store.set_idea_status(conn, idea["id"], "failed")
+                    print(f"[warn] taste failed ({idea['id'][:8]}): {e}")
+
+            if survivors:
+                try:
+                    verdicts = verify.verify_paper_batch(
+                        conn, cache, embedder, llm, paper, survivors, config, run_id,
+                    )
+                except Exception as e:
+                    print(f"[warn] paper batch verify failed ({pid}): {e}")
+                    verdicts = {}
+                for idea in survivors:
+                    v = verdicts.get(idea["id"])
+                    if v is None:
+                        store.set_idea_status(conn, idea["id"], "failed")
+                        continue
+                    try:
+                        _handle_verdict(idea, v, paper)
+                    except Exception as e:
+                        store.set_idea_status(conn, idea["id"], "failed")
+                        print(f"[warn] post-verdict failed ({idea['id'][:8]}): {e}")
+        else:
+            # Sync path (only used when paper_workers <= 1).
+            for idea_summary in ideas:
+                idea = next((i for i in store.get_ideas(conn, pid) if i["id"] == idea_summary["id"]), None)
+                if not idea:
+                    continue
+                try:
+                    t = taste.judge_taste(llm, idea["text"], paper)
+                    store.persist_taste(conn, idea["id"], t, _smart())
+                    if taste.below_taste_floor(t, config):
+                        store.set_idea_status(conn, idea["id"], "skipped_taste")
+                        continue
+                    v = verify.verify_idea(conn, cache, embedder, llm, idea, config, run_id)
+                    _handle_verdict(idea, v, paper)
+                except Exception as e:
+                    store.set_idea_status(conn, idea["id"], "failed")
+                    print(f"[warn] idea failed ({idea['id'][:8]}): {e}")
+
+        store.mark_frontier(conn, item["id"], "done")
+    except Exception as e:
+        store.mark_frontier(conn, item["id"], "failed")
+        print(f"[warn] failed expanding {pid}: {e}")
 
 
 def _smart() -> str:
