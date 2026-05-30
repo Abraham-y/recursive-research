@@ -154,6 +154,12 @@ def run(
     max_depth: Optional[int] = typer.Option(None, help="recursion depth cap (default: unbounded)"),
     max_nodes: Optional[int] = typer.Option(None, help="max papers to expand (default: unbounded)"),
     max_dollars: Optional[float] = typer.Option(None, help="spend guard (default: 25)"),
+    batch: Optional[bool] = typer.Option(None, "--batch/--no-batch",
+        help="Anthropic batch API for verification: 50% cheaper, async-friendly "
+             "(overrides MINER_USE_BATCH env)"),
+    paper_workers: Optional[int] = typer.Option(None,
+        help="papers to expand concurrently (with --batch); 1 = sequential "
+             "(overrides MINER_PAPER_WORKERS env)"),
     resume: bool = typer.Option(False, help="resume the latest aborted/incomplete run"),
     run_id: str = typer.Option(None, help="run to resume (with --resume; defaults to latest)"),
     db_path: str = "data/miner.db",
@@ -162,6 +168,10 @@ def run(
 
     With no --max-depth/--max-nodes, recursion is unbounded — it runs until the
     frontier empties (nobody is found doing the idea). Budget guards backstop it.
+
+    --batch enables Anthropic's batch endpoint for verification (50% cheaper,
+    decouples LLM latency from the per-paper critical path). Combine with
+    --paper-workers N to run N papers concurrently for a further wall-clock win.
     """
     conn = init_db(db_path)
     cache = Cache(conn)
@@ -195,12 +205,20 @@ def run(
             cfg.max_nodes = max_nodes
         if max_dollars is not None:
             cfg.max_dollars = max_dollars
+        if batch is not None:
+            cfg.use_batch = batch
+        if paper_workers is not None:
+            cfg.paper_workers = paper_workers
         if topic:
             cfg.topic = topic
         seed_ids = [s.strip() for s in seeds.split(",") if s.strip()]
         d = cfg.max_depth if cfg.max_depth is not None else "∞"
         n = cfg.max_nodes if cfg.max_nodes is not None else "∞"
-        typer.secho(f"running on {len(seed_ids)} seed(s), depth<={d}, nodes<={n}, ${cfg.max_dollars} guard", fg="cyan")
+        mode = (f"batch ×{cfg.paper_workers}" if (cfg.use_batch and cfg.paper_workers > 1)
+                else ("batch" if cfg.use_batch else "sync"))
+        typer.secho(
+            f"running on {len(seed_ids)} seed(s), depth<={d}, nodes<={n}, "
+            f"${cfg.max_dollars} guard, mode={mode}", fg="cyan")
         rid = run_mod.run(conn, cache, seed_ids, cfg)
 
     _run_summary(conn, rid)

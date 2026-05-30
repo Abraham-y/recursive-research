@@ -10,3 +10,12 @@ __pycache__/
 # Data & cache (regenerable; can be large)
 data/
 cache/
+
+# Generated reports / graphs (regenerable from the DB; don't commit)
+report.md
+report.json
+lib/
+
+# Harness / IDE state
+.claude/scheduled_tasks.lock
+.claude/projects/
